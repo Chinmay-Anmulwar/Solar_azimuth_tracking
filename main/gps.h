@@ -11,12 +11,11 @@ extern "C" {
 
 typedef enum
 {
-    GPS_STATUS_UART_UNAVAILABLE = 0,
-    GPS_STATUS_NO_NMEA,
+    GPS_STATUS_NO_UART_BYTES = 0,
+    GPS_STATUS_NMEA_INVALID,
     GPS_STATUS_WAITING_FOR_FIX,
-    GPS_STATUS_FIX_ACQUIRED,
     GPS_STATUS_FIX_VALID,
-    GPS_STATUS_FIX_LOST,
+    GPS_STATUS_FIX_STALE,
     GPS_STATUS_COMMUNICATION_LOST,
     GPS_STATUS_COMMUNICATION_RESTORED
 } gps_status_t;
@@ -36,6 +35,9 @@ typedef struct
 
     int satellites;
     int fix_quality;
+    int receiver_satellites;
+    int receiver_fix_quality;
+    bool receiver_diagnostics_fresh;
     float hdop;
     bool hdop_valid;
     bool hdop_fresh;
@@ -51,9 +53,13 @@ typedef struct
 
     uint32_t valid_rmc_count;
     uint32_t valid_gga_count;
+    uint32_t parsed_rmc_count;
+    uint32_t parsed_gga_count;
+    uint32_t measurement_pair_rejection_count;
     uint32_t nmea_sentence_count;
     uint32_t checksum_error_count;
     uint32_t malformed_sentence_count;
+    uint32_t uart_error_count;
     uint32_t uart_recovery_count;
 
 } gps_data_t;

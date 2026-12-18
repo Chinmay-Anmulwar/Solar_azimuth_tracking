@@ -8,6 +8,8 @@
 
 #include "gps.h"
 #include "solar_calc.h"
+#include "azimuth_tracker.h"
+#include "tracker_console.h"
 
 #define LOCATION_RECALC_DISTANCE_M 100.0
 #define DEG_TO_RAD 0.01745329251994329577
@@ -37,13 +39,15 @@ static void print_gps_solar(const gps_data_t *gps,
     printf("               GPS + SOLAR CALCULATIONS\n");
     printf("=====================================================\n");
 
+    printf("GPS Status            : VALID\n");
+
     printf("Latitude              : %.6f\n", gps->latitude);
     printf("Longitude             : %.6f\n", gps->longitude);
 
-    printf("Date                  : %02d/%02d/%04d\n",
+    printf("Date (DD/MM/YYYY)     : %02d/%02d/%04d\n",
            gps->day, gps->month, gps->year);
 
-    printf("UTC                   : %02d:%02d:%02d\n",
+    printf("UTC Time              : %02d:%02d:%02d\n",
            gps->utc_hour,
            gps->utc_minute,
            gps->utc_second);
@@ -62,7 +66,7 @@ static void print_gps_solar(const gps_data_t *gps,
         ist_hour -= 24;
     }
 
-    printf("IST                   : %02d:%02d:%02d\n",
+    printf("IST Time              : %02d:%02d:%02d\n",
            ist_hour, ist_minute, ist_second);
 
     printf("Satellites            : %d\n", gps->satellites);
@@ -72,7 +76,7 @@ static void print_gps_solar(const gps_data_t *gps,
     printf("Day Number            : %d\n", solar->day_number);
     printf("Equation of Time      : %.4f min\n",
            solar->equation_of_time);
-    printf("UTC Solar Time Correction : %.4f min\n",
+    printf("Time Correction       : %.4f min\n",
            solar->time_correction);
     printf("Local Solar Time      : %.4f hours\n",
            solar->local_solar_time);
@@ -80,7 +84,7 @@ static void print_gps_solar(const gps_data_t *gps,
            solar->hour_angle);
     printf("Declination           : %.4f deg\n",
            solar->declination);
-    printf("Zenith Angle          : %.4f deg\n",
+    printf("Zenith                : %.4f deg\n",
            solar->zenith_angle);
     printf("Elevation             : %.4f deg\n",
            solar->elevation_angle);
@@ -94,12 +98,11 @@ static const char *gps_status_text(gps_status_t status)
 {
     switch (status)
     {
-        case GPS_STATUS_UART_UNAVAILABLE: return "UART communication unavailable";
-        case GPS_STATUS_NO_NMEA: return "UART data arriving, no valid NMEA";
-        case GPS_STATUS_WAITING_FOR_FIX: return "NMEA arriving, waiting for GPS fix";
-        case GPS_STATUS_FIX_ACQUIRED: return "GPS fix acquired";
+        case GPS_STATUS_NO_UART_BYTES: return "No UART bytes received yet";
+        case GPS_STATUS_NMEA_INVALID: return "UART bytes arriving, no valid NMEA";
+        case GPS_STATUS_WAITING_FOR_FIX: return "Valid NMEA; awaiting GNSS fix (check antenna/sky if prolonged)";
         case GPS_STATUS_FIX_VALID: return "GPS fix valid";
-        case GPS_STATUS_FIX_LOST: return "GPS fix lost";
+        case GPS_STATUS_FIX_STALE: return "GPS fix stale or explicitly lost";
         case GPS_STATUS_COMMUNICATION_LOST: return "GPS communication lost";
         case GPS_STATUS_COMMUNICATION_RESTORED: return "GPS communication restored";
         default: return "Unknown GPS status";
@@ -108,6 +111,25 @@ static const char *gps_status_text(gps_status_t status)
 
 static void print_gps_diagnostics(const gps_data_t *gps)
 {
+    if (!gps->fix_valid)
+    {
+        printf("\n[GPS WAIT] uptime %lu s | %s | UART %s | NMEA %s\n",
+               (unsigned long)gps->startup_elapsed_seconds,
+               gps_status_text(gps->status),
+               gps->communication_active ? "active" : "silent",
+               gps->nmea_active ? "recent" : "invalid/stale");
+        printf("GGA %s: satellites %d, quality %d | parsed RMC/GGA %lu/%lu | checksum %lu, malformed %lu, UART errors %lu, recoveries %lu\n",
+               gps->receiver_diagnostics_fresh ? "recent" : "last",
+               gps->receiver_satellites, gps->receiver_fix_quality,
+               (unsigned long)gps->parsed_rmc_count,
+               (unsigned long)gps->parsed_gga_count,
+               (unsigned long)gps->checksum_error_count,
+               (unsigned long)gps->malformed_sentence_count,
+               (unsigned long)gps->uart_error_count,
+               (unsigned long)gps->uart_recovery_count);
+        return;
+    }
+
     printf("\n[GPS DIAGNOSTICS] uptime %lu s | %s\n",
            (unsigned long)gps->startup_elapsed_seconds,
            gps_status_text(gps->status));
@@ -115,8 +137,14 @@ static void print_gps_diagnostics(const gps_data_t *gps)
            gps->communication_active ? "active" : "unavailable",
            gps->nmea_active ? "active" : "not recent",
            gps->fix_valid ? "valid" : "invalid");
-    printf("Satellites: %d | Fix quality: %d\n",
-           gps->satellites, gps->fix_quality);
+    printf("%s GGA satellites: %d | fix quality: %d\n",
+           gps->receiver_diagnostics_fresh ? "Recent" : "Last",
+           gps->receiver_satellites, gps->receiver_fix_quality);
+    if (gps->fix_valid)
+    {
+        printf("Validated snapshot satellites: %d | Fix quality: %d\n",
+               gps->satellites, gps->fix_quality);
+    }
     if (gps->hdop_valid && gps->hdop_fresh)
     {
         printf("HDOP: %.2f | valid: yes | fresh: yes\n", (double)gps->hdop);
@@ -139,12 +167,16 @@ static void print_gps_diagnostics(const gps_data_t *gps)
         printf("Fresh position/date/time: unavailable (stale coordinates are suppressed)\n");
     }
 
-    printf("Valid RMC: %lu | Valid GGA: %lu | NMEA: %lu | Checksum errors: %lu | Malformed: %lu | UART recovery attempts: %lu\n",
+    printf("Parsed RMC/GGA: %lu/%lu | Accepted RMC/GGA: %lu/%lu | Pair rejects: %lu | NMEA: %lu | Checksum errors: %lu | Malformed: %lu | UART errors: %lu | UART recovery attempts: %lu\n",
+           (unsigned long)gps->parsed_rmc_count,
+           (unsigned long)gps->parsed_gga_count,
            (unsigned long)gps->valid_rmc_count,
            (unsigned long)gps->valid_gga_count,
+           (unsigned long)gps->measurement_pair_rejection_count,
            (unsigned long)gps->nmea_sentence_count,
            (unsigned long)gps->checksum_error_count,
            (unsigned long)gps->malformed_sentence_count,
+           (unsigned long)gps->uart_error_count,
            (unsigned long)gps->uart_recovery_count);
 }
 
@@ -152,6 +184,7 @@ void app_main(void)
 {
     gps_data_t gps = {0};
     solar_data_t solar = {0};
+    azimuth_tracker_config_t tracker_config;
 
     while (!gps_init())
     {
@@ -159,10 +192,19 @@ void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
 
+    azimuth_tracker_get_default_config(&tracker_config);
+    if (!azimuth_tracker_init(&tracker_config)) {
+        printf("Physical azimuth motor initialization failed; inspect the motor error. Tracking remains disabled.\n");
+    }
+    if (!tracker_console_init()) {
+        printf("Tracker serial console initialization failed; no bench commands are available.\n");
+    }
+
+    /* Finish shared-state and UART-console setup before GPS can log from its task. */
     while (xTaskCreate(
                gps_task,
                "gps_task",
-               4096,
+               6144,
                NULL,
                5,
                NULL) != pdPASS)
@@ -182,6 +224,8 @@ void app_main(void)
 
     while (1) {
         gps_get_data(&gps);
+        tracker_console_process(&gps);
+        azimuth_tracker_process(&gps);
 
         TickType_t now = xTaskGetTickCount();
         if ((now - last_diagnostic_ticks) >= pdMS_TO_TICKS(10000))

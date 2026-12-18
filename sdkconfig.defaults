@@ -1,0 +1,3 @@
+# app_main performs GPS/SPA diagnostics and initializes the serial console.
+# Keep ample headroom for ESP-IDF logging and newlib formatted output.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

@@ -7,6 +7,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 
 #include "driver/uart.h"
 #include "driver/gpio.h"
@@ -24,9 +25,12 @@
 /* Physical wiring: GPS TX -> ESP32 GPIO25; GPS RX -> ESP32 GPIO26. */
 
 #define GPS_RX_BUFFER_SIZE         1024
+#define GPS_UART_EVENT_QUEUE_SIZE  20
 #define GPS_LINE_SIZE              128
-#define GPS_DATA_TIMEOUT_MS        5000
-#define GPS_RX_TIMEOUT_MS          5000
+#define GPS_VALID_NMEA_TIMEOUT_MS  5000
+#define GPS_UART_SILENCE_TIMEOUT_MS 5000
+#define GPS_FIX_STALE_TIMEOUT_MS   5000
+#define GPS_STATUS_LOG_INTERVAL_MS 30000
 #define GPS_MIN_SATELLITES         4
 #define GPS_MAX_SATELLITES         99
 #define GPS_MAX_HDOP               5.0f
@@ -45,12 +49,15 @@ static SemaphoreHandle_t gps_mutex = NULL;
 static bool gps_initialized = false;
 static bool have_received_uart_data = false;
 static bool have_acquired_fix = false;
-static gps_status_t last_reported_status = GPS_STATUS_UART_UNAVAILABLE;
+static gps_status_t last_reported_status = GPS_STATUS_NO_UART_BYTES;
+static int64_t last_status_log_us = 0;
+static int64_t last_uart_error_log_us = 0;
 
 static int64_t gps_start_time_us = 0;
 static int64_t last_rx_time_us = 0;
 static int64_t last_nmea_time_us = 0;
 static int64_t last_valid_measurement_us = 0;
+static int64_t last_gga_diagnostics_us = 0;
 static bool have_valid_measurement = false;
 static int64_t last_published_epoch_us = 0;
 static bool have_published_epoch = false;
@@ -90,21 +97,32 @@ static gga_sample_t pending_gga;
 static bool have_pending_rmc = false;
 static bool have_pending_gga = false;
 static bool uart_driver_installed = false;
+static QueueHandle_t gps_uart_event_queue = NULL;
 static uint32_t recovery_attempts_since_rx = 0;
 
 static const char *status_name(gps_status_t status)
 {
     switch (status)
     {
-        case GPS_STATUS_UART_UNAVAILABLE: return "UART communication unavailable";
-        case GPS_STATUS_NO_NMEA: return "UART data, no valid NMEA";
-        case GPS_STATUS_WAITING_FOR_FIX: return "NMEA arriving, waiting for GPS fix";
-        case GPS_STATUS_FIX_ACQUIRED: return "GPS fix acquired";
+        case GPS_STATUS_NO_UART_BYTES: return "no UART bytes received yet";
+        case GPS_STATUS_NMEA_INVALID: return "UART bytes arriving, no valid NMEA";
+        case GPS_STATUS_WAITING_FOR_FIX: return "valid NMEA; awaiting GNSS fix, inspect antenna/sky if prolonged";
         case GPS_STATUS_FIX_VALID: return "GPS fix valid";
-        case GPS_STATUS_FIX_LOST: return "GPS fix lost";
+        case GPS_STATUS_FIX_STALE: return "GPS fix stale or explicitly lost";
         case GPS_STATUS_COMMUNICATION_LOST: return "GPS communication lost";
         case GPS_STATUS_COMMUNICATION_RESTORED: return "GPS communication restored";
         default: return "Unknown GPS status";
+    }
+}
+
+static void log_uart_error_rate_limited(const char *message)
+{
+    const int64_t now = esp_timer_get_time();
+    if (last_uart_error_log_us == 0 ||
+        now - last_uart_error_log_us >= GPS_STATUS_LOG_INTERVAL_MS * 1000LL)
+    {
+        ESP_LOGW(TAG, "%s", message);
+        last_uart_error_log_us = now;
     }
 }
 
@@ -186,6 +204,34 @@ static bool valid_coordinate(double latitude, double longitude)
            longitude >= -180.0 && longitude <= 180.0;
 }
 
+static void update_receiver_diagnostics(int fix_quality, int satellites)
+{
+    last_gga_diagnostics_us = esp_timer_get_time();
+    if (!xSemaphoreTake(gps_mutex, portMAX_DELAY))
+    {
+        return;
+    }
+
+    if (fix_quality >= 0 && fix_quality <= 8)
+    {
+        gps_data.receiver_fix_quality = fix_quality;
+    }
+    if (satellites >= 0 && satellites <= GPS_MAX_SATELLITES)
+    {
+        gps_data.receiver_satellites = satellites;
+    }
+    xSemaphoreGive(gps_mutex);
+}
+
+static void count_pair_rejection(void)
+{
+    if (xSemaphoreTake(gps_mutex, portMAX_DELAY))
+    {
+        gps_data.measurement_pair_rejection_count++;
+        xSemaphoreGive(gps_mutex);
+    }
+}
+
 static bool valid_nmea_coordinate(const struct minmea_float *value, int max_degrees)
 {
     if (value->scale <= 0)
@@ -196,12 +242,28 @@ static bool valid_nmea_coordinate(const struct minmea_float *value, int max_degr
     const int64_t degree_unit = (int64_t)value->scale * 100;
     const int64_t degrees = magnitude / degree_unit;
     const int64_t minute_units = magnitude % degree_unit;
-    return degrees <= max_degrees && minute_units < (int64_t)value->scale * 6000 &&
+    /* NMEA coordinates are ddmm.mmmm. After removing the degree field, the
+     * remainder is minutes scaled by value->scale and must be below 60. */
+    return degrees <= max_degrees && minute_units < (int64_t)value->scale * 60 &&
            (degrees < max_degrees || minute_units == 0);
 }
 
 static esp_err_t configure_uart(void)
 {
+    /* A prior partial initialization may have left the driver installed.
+     * Delete it before installing again so retries never create two UART2
+     * owners or fail permanently with ESP_ERR_INVALID_STATE. */
+    if (uart_driver_installed)
+    {
+        const esp_err_t delete_err = uart_driver_delete(GPS_UART_PORT);
+        if (delete_err != ESP_OK)
+        {
+            return delete_err;
+        }
+        uart_driver_installed = false;
+        gps_uart_event_queue = NULL;
+    }
+
     uart_config_t uart_config = {
         .baud_rate = GPS_BAUD_RATE,
         .data_bits = UART_DATA_8_BITS,
@@ -212,7 +274,8 @@ static esp_err_t configure_uart(void)
     };
 
     esp_err_t err = uart_driver_install(
-        GPS_UART_PORT, GPS_RX_BUFFER_SIZE * 2, 0, 0, NULL, 0);
+        GPS_UART_PORT, GPS_RX_BUFFER_SIZE * 2, 0,
+        GPS_UART_EVENT_QUEUE_SIZE, &gps_uart_event_queue, 0);
     if (err != ESP_OK)
     {
         return err;
@@ -231,8 +294,17 @@ static esp_err_t configure_uart(void)
     }
     if (err != ESP_OK)
     {
-        uart_driver_delete(GPS_UART_PORT);
-        uart_driver_installed = false;
+        const esp_err_t cleanup_err = uart_driver_delete(GPS_UART_PORT);
+        if (cleanup_err == ESP_OK)
+        {
+            uart_driver_installed = false;
+            gps_uart_event_queue = NULL;
+        }
+        else
+        {
+            ESP_LOGE(TAG, "UART2 configuration failed (%s) and driver cleanup failed (%s)",
+                     esp_err_to_name(err), esp_err_to_name(cleanup_err));
+        }
         return err;
     }
 
@@ -244,11 +316,13 @@ static void update_fix_state(void)
 {
     const int64_t now = esp_timer_get_time();
     const bool communication_active = have_received_uart_data &&
-        (now - last_rx_time_us < GPS_RX_TIMEOUT_MS * 1000LL);
+        (now - last_rx_time_us < GPS_UART_SILENCE_TIMEOUT_MS * 1000LL);
     const bool nmea_active = last_nmea_time_us != 0 &&
-        (now - last_nmea_time_us < GPS_DATA_TIMEOUT_MS * 1000LL);
+        (now - last_nmea_time_us < GPS_VALID_NMEA_TIMEOUT_MS * 1000LL);
     const bool measurement_fresh = have_valid_measurement &&
-        (now - last_valid_measurement_us < GPS_DATA_TIMEOUT_MS * 1000LL);
+        (now - last_valid_measurement_us < GPS_FIX_STALE_TIMEOUT_MS * 1000LL);
+    const bool receiver_diagnostics_fresh = last_gga_diagnostics_us != 0 &&
+        (now - last_gga_diagnostics_us < GPS_VALID_NMEA_TIMEOUT_MS * 1000LL);
     const bool fix_valid = communication_active && nmea_active && measurement_fresh;
 
     gps_status_t previous_status = last_reported_status;
@@ -258,22 +332,19 @@ static void update_fix_state(void)
     {
         new_status = have_received_uart_data
             ? GPS_STATUS_COMMUNICATION_LOST
-            : GPS_STATUS_UART_UNAVAILABLE;
+            : GPS_STATUS_NO_UART_BYTES;
     }
     else if (!nmea_active)
     {
-        new_status = GPS_STATUS_NO_NMEA;
+        new_status = GPS_STATUS_NMEA_INVALID;
     }
     else if (fix_valid)
     {
-        new_status = have_acquired_fix
-            ? GPS_STATUS_FIX_VALID
-            : GPS_STATUS_FIX_ACQUIRED;
+        new_status = GPS_STATUS_FIX_VALID;
     }
-    else if (previous_status == GPS_STATUS_FIX_VALID ||
-             previous_status == GPS_STATUS_FIX_ACQUIRED)
+    else if (have_acquired_fix)
     {
-        new_status = GPS_STATUS_FIX_LOST;
+        new_status = GPS_STATUS_FIX_STALE;
     }
     else
     {
@@ -282,20 +353,23 @@ static void update_fix_state(void)
 
     if (new_status != previous_status)
     {
-        if (new_status == GPS_STATUS_COMMUNICATION_LOST ||
-                 new_status == GPS_STATUS_UART_UNAVAILABLE ||
-                 new_status == GPS_STATUS_FIX_LOST)
+        const bool noteworthy_transition =
+            new_status == GPS_STATUS_COMMUNICATION_LOST ||
+            new_status == GPS_STATUS_FIX_STALE ||
+            (previous_status == GPS_STATUS_COMMUNICATION_LOST && communication_active);
+        if (noteworthy_transition &&
+            (last_status_log_us == 0 ||
+             now - last_status_log_us >= GPS_STATUS_LOG_INTERVAL_MS * 1000LL))
         {
-            ESP_LOGW(TAG, "%s", status_name(new_status));
-        }
-        else
-        {
-            ESP_LOGI(TAG, "%s", status_name(new_status));
-        }
-
-        if (previous_status == GPS_STATUS_COMMUNICATION_LOST && communication_active)
-        {
-            ESP_LOGI(TAG, "%s", status_name(GPS_STATUS_COMMUNICATION_RESTORED));
+            if (previous_status == GPS_STATUS_COMMUNICATION_LOST && communication_active)
+            {
+                ESP_LOGI(TAG, "%s", status_name(GPS_STATUS_COMMUNICATION_RESTORED));
+            }
+            else
+            {
+                ESP_LOGW(TAG, "%s", status_name(new_status));
+            }
+            last_status_log_us = now;
         }
     }
 
@@ -312,6 +386,7 @@ static void update_fix_state(void)
         gps_data.data_fresh = fix_valid;
         gps_data.fix_valid = fix_valid;
         gps_data.hdop_fresh = gps_data.hdop_valid && measurement_fresh;
+        gps_data.receiver_diagnostics_fresh = receiver_diagnostics_fresh;
         gps_data.startup_elapsed_seconds =
             (uint32_t)((now - gps_start_time_us) / 1000000LL);
         gps_data.status = new_status;
@@ -350,6 +425,7 @@ static bool try_publish_pair(void)
     const int64_t receive_delta = pending_rmc.receive_time_us - pending_gga.receive_time_us;
     if (llabs(receive_delta) > GPS_PAIR_MAX_AGE_MS * 1000LL)
     {
+        count_pair_rejection();
         if (receive_delta < 0) have_pending_rmc = false;
         else have_pending_gga = false;
         return false;
@@ -372,9 +448,18 @@ static bool try_publish_pair(void)
 
     if (llabs(rmc_epoch - gga_epoch) > GPS_PAIR_MAX_EPOCH_US)
     {
-        /* Discard both mismatched candidates, retaining any recent published fix. */
-        have_pending_rmc = false;
-        have_pending_gga = false;
+        /* Keep the newer candidate so it can pair with the matching sentence
+         * on the next receiver epoch. Discarding both unnecessarily loses
+         * that candidate after a single epoch mismatch. */
+        count_pair_rejection();
+        if (rmc_epoch < gga_epoch)
+        {
+            have_pending_rmc = false;
+        }
+        else
+        {
+            have_pending_gga = false;
+        }
         return false;
     }
 
@@ -386,12 +471,14 @@ static bool try_publish_pair(void)
             GPS_MAX_POSITION_DELTA_M)
     {
         /* Bad or contradictory candidates do not erase a still-fresh snapshot. */
+        count_pair_rejection();
         return false;
     }
 
     if (have_published_epoch && rmc_epoch <= last_published_epoch_us)
     {
         /* A replayed or non-advancing receiver timestamp must not refresh data. */
+        count_pair_rejection();
         return false;
     }
 
@@ -441,6 +528,12 @@ static void parse_sentence(const char *sentence)
                 xSemaphoreGive(gps_mutex);
             }
             return;
+        }
+
+        if (xSemaphoreTake(gps_mutex, portMAX_DELAY))
+        {
+            gps_data.parsed_rmc_count++;
+            xSemaphoreGive(gps_mutex);
         }
 
         /* A checksum-valid RMC status V explicitly reports no valid fix. */
@@ -494,17 +587,27 @@ static void parse_sentence(const char *sentence)
             return;
         }
 
+        if (xSemaphoreTake(gps_mutex, portMAX_DELAY))
+        {
+            gps_data.parsed_gga_count++;
+            xSemaphoreGive(gps_mutex);
+        }
+
+        const float hdop = minmea_tofloat(&gga.hdop);
+
         /* A checksum-valid GGA quality 0 explicitly reports no satellite fix. */
         if (gga.fix_quality == 0)
         {
             invalidate_current_measurement();
+            update_receiver_diagnostics(gga.fix_quality, gga.satellites_tracked);
             update_fix_state();
             return;
         }
 
+        update_receiver_diagnostics(gga.fix_quality, gga.satellites_tracked);
+
         const double latitude = minmea_tocoord(&gga.latitude);
         const double longitude = minmea_tocoord(&gga.longitude);
-        const float hdop = minmea_tofloat(&gga.hdop);
         const bool supported_fix_quality = gga.fix_quality == 1 ||
             gga.fix_quality == 2 || gga.fix_quality == 4 || gga.fix_quality == 5;
         pending_gga = (gga_sample_t){
@@ -557,7 +660,7 @@ bool gps_init(void)
     }
 
     gps_start_time_us = esp_timer_get_time();
-    gps_data.status = GPS_STATUS_UART_UNAVAILABLE;
+    gps_data.status = GPS_STATUS_NO_UART_BYTES;
 
     const esp_err_t err = configure_uart();
     if (err != ESP_OK)
@@ -572,6 +675,58 @@ bool gps_init(void)
     return true;
 }
 
+static void handle_uart_events(int *line_index)
+{
+    if (gps_uart_event_queue == NULL || line_index == NULL)
+    {
+        return;
+    }
+
+    uart_event_t event;
+    while (xQueueReceive(gps_uart_event_queue, &event, 0) == pdTRUE)
+    {
+        switch (event.type)
+        {
+            case UART_FIFO_OVF:
+            case UART_BUFFER_FULL:
+                /* Data was lost: flush only this corrupted RX stream and resync. */
+                (void)uart_flush_input(GPS_UART_PORT);
+                (void)xQueueReset(gps_uart_event_queue);
+                *line_index = 0;
+                have_pending_rmc = false;
+                have_pending_gga = false;
+                if (xSemaphoreTake(gps_mutex, portMAX_DELAY))
+                {
+                    gps_data.uart_error_count++;
+                    xSemaphoreGive(gps_mutex);
+                }
+                log_uart_error_rate_limited(
+                    "UART2 RX overflow; input stream flushed and parser resynchronized");
+                break;
+
+            case UART_PARITY_ERR:
+            case UART_FRAME_ERR:
+            case UART_BREAK:
+                /* Preserve UART operation; discard a possibly corrupted sentence. */
+                *line_index = 0;
+                have_pending_rmc = false;
+                have_pending_gga = false;
+                if (xSemaphoreTake(gps_mutex, portMAX_DELAY))
+                {
+                    gps_data.uart_error_count++;
+                    xSemaphoreGive(gps_mutex);
+                }
+                log_uart_error_rate_limited(
+                    "UART2 framing/parity/break error; parser state discarded without driver reset");
+                break;
+
+            default:
+                /* UART_DATA and other informational events need no action here. */
+                break;
+        }
+    }
+}
+
 static void recover_uart(void)
 {
     esp_err_t err = ESP_OK;
@@ -581,6 +736,7 @@ static void recover_uart(void)
         if (err == ESP_OK)
         {
             uart_driver_installed = false;
+            gps_uart_event_queue = NULL;
         }
     }
 
@@ -631,10 +787,20 @@ void gps_task(void *pvParameters)
             pdMS_TO_TICKS(1000));
 
         int64_t now = esp_timer_get_time();
+        if (len < 0)
+        {
+            if (xSemaphoreTake(gps_mutex, portMAX_DELAY))
+            {
+                gps_data.uart_error_count++;
+                xSemaphoreGive(gps_mutex);
+            }
+            log_uart_error_rate_limited(
+                "uart_read_bytes reported a UART2 read error; monitoring for byte-level recovery");
+        }
         if (len > 0)
         {
             const bool communication_was_lost = have_received_uart_data &&
-                (now - last_rx_time_us >= GPS_RX_TIMEOUT_MS * 1000LL);
+                (now - last_rx_time_us >= GPS_UART_SILENCE_TIMEOUT_MS * 1000LL);
             have_received_uart_data = true;
             last_rx_time_us = now;
 
@@ -676,7 +842,19 @@ void gps_task(void *pvParameters)
                 }
                 else if (c != '\r')
                 {
-                    if (line_index < GPS_LINE_SIZE - 1)
+                    if (c == '$')
+                    {
+                        /* Resynchronize at a new NMEA start after any dropped
+                         * or corrupt byte; checksums still gate acceptance. */
+                        if (line_index != 0 && xSemaphoreTake(gps_mutex, portMAX_DELAY))
+                        {
+                            gps_data.malformed_sentence_count++;
+                            xSemaphoreGive(gps_mutex);
+                        }
+                        line_index = 0;
+                        line[line_index++] = c;
+                    }
+                    else if (line_index < GPS_LINE_SIZE - 1)
                     {
                         line[line_index++] = c;
                     }
@@ -693,18 +871,21 @@ void gps_task(void *pvParameters)
             }
         }
 
+        handle_uart_events(&line_index);
+
         update_fix_state();
         now = esp_timer_get_time();
 
         const int64_t uart_silence_us = have_received_uart_data
             ? now - last_rx_time_us
             : now - gps_start_time_us;
-        const int64_t nmea_silence_us = last_nmea_time_us != 0
-            ? now - last_nmea_time_us
-            : now - gps_start_time_us;
+        /*
+         * Reinstall UART2 only after actual byte-level silence. A lack of
+         * checksum-valid NMEA while bytes are arriving is a framing/parser or
+         * signal-quality diagnostic, not evidence that the UART driver died.
+         */
         const bool communication_stalled =
-            uart_silence_us >= GPS_RECOVERY_TIMEOUT_MS * 1000LL ||
-            nmea_silence_us >= GPS_RECOVERY_TIMEOUT_MS * 1000LL;
+            uart_silence_us >= GPS_RECOVERY_TIMEOUT_MS * 1000LL;
         if (communication_stalled)
         {
             const int64_t retry_period =
@@ -726,6 +907,10 @@ void gps_task(void *pvParameters)
 
                 last_recovery_attempt_us = now;
                 recover_uart();
+                /* Do not join a pre-reset partial line or pair old candidates. */
+                line_index = 0;
+                have_pending_rmc = false;
+                have_pending_gga = false;
             }
         }
 
